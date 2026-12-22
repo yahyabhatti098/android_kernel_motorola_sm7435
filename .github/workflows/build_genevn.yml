@@ -8,30 +8,34 @@ on:
         required: true
         default: true
         type: boolean
+      nomount_ref:
+        description: 'NoMount tag/commit (v2.4.0 recommended to match v2.4.0 metamodule ZIP)'
+        required: true
+        default: 'v2.4.0'
+        type: string
       susfs_commit:
         description: 'susfs4ksu commit/branch'
         required: true
         default: '784ac9e'
         type: string
       thin_lto:
-        description: 'Use Thin LTO (fallback if Full LTO still kills the runner)'
+        description: 'Use Thin LTO (faster, avoids OOM, keeps CFI & module ABI)'
         required: true
-        default: false
+        default: true
         type: boolean
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Maximize disk space & add swap (Full LTO safety)
+      - name: Maximize disk space & add swap
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           sudo swapoff -a || true
           sudo rm -f /swapfile /mnt/swapfile
-          # Up to 16G of swap, always leaving about 20G free for the build
           FREE=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
-          SIZE=$((FREE - 20))
-          if [ "$SIZE" -gt 16 ]; then SIZE=16; fi
+          SIZE=$((FREE - 25))
+          if [ "$SIZE" -gt 32 ]; then SIZE=32; fi
           if [ "$SIZE" -lt 8 ]; then SIZE=8; fi
           sudo fallocate -l "${SIZE}G" /swapfile_ksu
           sudo chmod 600 /swapfile_ksu
@@ -43,7 +47,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev python3 zstd lz4 zip unzip cpio dwarves gcc-aarch64-linux-gnu
+          sudo apt-get install -y bc bison build-essential ccache curl flex git kmod libelf-dev libssl-dev python3 python-is-python3 rsync zstd lz4 zip unzip cpio dwarves gcc-aarch64-linux-gnu
 
       - name: Checkout fork
         uses: actions/checkout@v4
@@ -51,27 +55,46 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout exact kernel baseline (a4da8996fdea)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cp arch/arm64/configs/genevn_stock_defconfig /tmp/genevn_stock_defconfig
-          FULL_SHA=$(curl -sf "https://api.github.com/repos/LineageOS/android_kernel_motorola_sm7435/commits/a4da8996fdea" | python3 -c "import sys,json; print(json.load(sys.stdin)['sha'])" || true)
-          if [ -n "$FULL_SHA" ]; then
-            echo "Resolved exact commit: $FULL_SHA"
-            (git fetch --depth=1 https://github.com/LineageOS/android_kernel_motorola_sm7435.git "$FULL_SHA" && git checkout "$FULL_SHA") || echo "Direct SHA fetch blocked, staying on lineage-24.0 HEAD"
-          else
-            echo "Could not resolve a4da8996fdea directly, staying on lineage-24.0 HEAD"
+
+          FULL_SHA=$(curl -sfL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/LineageOS/android_kernel_motorola_sm7435/commits/a4da8996fdea" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['sha'])" || true)
+
+          if [ -z "$FULL_SHA" ]; then
+            echo "ERROR: Could not resolve commit a4da8996fdea from GitHub API."
+            exit 1
           fi
+
+          echo "Resolved exact baseline commit: $FULL_SHA"
+
+          if ! git fetch --no-tags --depth=1 https://github.com/LineageOS/android_kernel_motorola_sm7435.git "$FULL_SHA"; then
+            echo "Direct SHA fetch failed; fetching lineage-24.0 history to locate $FULL_SHA..."
+            git fetch --no-tags --depth=500 https://github.com/LineageOS/android_kernel_motorola_sm7435.git lineage-24.0 || true
+            if ! git cat-file -e "${FULL_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags https://github.com/LineageOS/android_kernel_motorola_sm7435.git lineage-24.0
+            fi
+          fi
+
+          git checkout --force "$FULL_SHA"
+          git tag -l | xargs -r git tag -d || true
           cp /tmp/genevn_stock_defconfig arch/arm64/configs/genevn_stock_defconfig
           head -n 5 Makefile
 
       - name: Download exact clang-r596125 (Clang 22.0.2)
         run: |
           mkdir -p "$GITHUB_WORKSPACE/clang"
-          curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/e7a1fa9e953f2d3ffba29f1436e9124977df813c/clang-r596125.tar.gz" | tar -xz -C "$GITHUB_WORKSPACE/clang"
+          curl -fsSL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/e7a1fa9e953f2d3ffba29f1436e9124977df813c/clang-r596125.tar.gz" \
+            | tar -xz -C "$GITHUB_WORKSPACE/clang"
           "$GITHUB_WORKSPACE/clang/bin/clang" --version
 
       - name: Integrate Official tiann/KernelSU (64833c0)
         run: |
-          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/64833c0/kernel/setup.sh" | bash -s 64833c0
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/tiann/KernelSU/64833c0/kernel/setup.sh" | bash -s 64833c0
 
       - name: Integrate SUSFS v2.4.0 (gki-android12-5.10)
         run: |
@@ -79,40 +102,44 @@ jobs:
           git -C "$GITHUB_WORKSPACE/susfs4ksu" checkout "${{ inputs.susfs_commit }}"
 
           cp "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" KernelSU/
-          cd KernelSU
-          patch -p1 --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch || true
-          cd ..
+          set +e
+          (cd KernelSU && patch -p1 --batch --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch)
+          KSU_PATCH_RC=$?
+          set -e
 
           cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/fs/"* fs/
           cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/include/linux/"* include/linux/
           cp "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch" .
-          patch -p1 --no-backup-if-mismatch < 50_add_susfs_in_gki-android12-5.10.patch || true
+          set +e
+          patch -p1 --batch --no-backup-if-mismatch < 50_add_susfs_in_gki-android12-5.10.patch
+          KERNEL_PATCH_RC=$?
+          set -e
 
           REJS=$(find . -name '*.rej')
-          if [ -n "$REJS" ]; then
-            echo "=== REJECTED HUNKS FOUND ==="
+          if [ -n "$REJS" ] || [ "$KSU_PATCH_RC" -ne 0 ] || [ "$KERNEL_PATCH_RC" -ne 0 ]; then
+            echo "=== PATCH FAILURE (KSU_RC=$KSU_PATCH_RC, KERNEL_RC=$KERNEL_PATCH_RC) ==="
+            mkdir -p "$GITHUB_WORKSPACE/rej_logs"
             for f in $REJS; do
               echo "--- $f ---"
               cat "$f"
+              cp --parents "$f" "$GITHUB_WORKSPACE/rej_logs/"
             done
-            mkdir -p "$GITHUB_WORKSPACE/rej_logs"
-            find . -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/rej_logs" \;
             exit 1
           fi
 
       - name: Integrate NoMount built-in (optional)
         if: ${{ inputs.include_nomount }}
         run: |
-          curl -sL "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -s master
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -s "${{ inputs.nomount_ref }}"
           REJS=$(find . -name '*.rej')
           if [ -n "$REJS" ]; then
             echo "=== NOMOUNT REJECTED HUNKS ==="
+            mkdir -p "$GITHUB_WORKSPACE/rej_logs"
             for f in $REJS; do
               echo "--- $f ---"
               cat "$f"
+              cp --parents "$f" "$GITHUB_WORKSPACE/rej_logs/"
             done
-            mkdir -p "$GITHUB_WORKSPACE/rej_logs"
-            find . -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/rej_logs" \;
             exit 1
           fi
 
@@ -124,7 +151,7 @@ jobs:
           path: ${{ github.workspace }}/rej_logs
           if-no-files-found: ignore
 
-      - name: Configure & Build Kernel Image
+      - name: Configure, Verify UTS_RELEASE, & Build Kernel Image
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           sed -i "s/-dirty//g" scripts/setlocalversion || true
@@ -132,6 +159,8 @@ jobs:
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- genevn_stock_defconfig
 
           ./scripts/config --file out/.config \
+            --disable WERROR \
+            --disable DEBUG_INFO \
             --enable KSU \
             --enable KPROBES \
             --enable HAVE_KPROBES \
@@ -151,15 +180,19 @@ jobs:
             ./scripts/config --file out/.config --enable NOMOUNT
           fi
 
-          # Debug info makes the LTO link run out of memory; it does not change Image or module ABI
-          ./scripts/config --file out/.config --disable DEBUG_INFO
-
           if [ "${{ inputs.thin_lto }}" = "true" ]; then
             ./scripts/config --file out/.config --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN
           fi
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_LTO|CONFIG_MODVERSIONS|CONFIG_LOCALVERSION|CONFIG_DEBUG_INFO' out/.config
+          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_LTO|CONFIG_CFI|CONFIG_MODVERSIONS|CONFIG_LOCALVERSION|CONFIG_DEBUG_INFO|CONFIG_WERROR' out/.config
+
+          make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-error" modules_prepare
+          cat out/include/generated/utsrelease.h
+          if ! grep -qx '#define UTS_RELEASE "5.10.272-gki-ga4da8996fdea"' out/include/generated/utsrelease.h; then
+            echo "ERROR: UTS_RELEASE mismatch! Vendor modules will fail to load at boot."
+            exit 1
+          fi
 
           make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-error" Image
 
@@ -167,11 +200,44 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AK3"
           cd "$GITHUB_WORKSPACE/AK3"
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/' anykernel.sh
-          sed -i 's/device.name1=maguro/device.name1=genevn/' anykernel.sh
-          sed -i 's/device.name2=toro/device.name2=geneva/' anykernel.sh
-          sed -i -E 's|^block=.*|block=boot;|' anykernel.sh
-          sed -i -E 's|^is_slot_device=.*|is_slot_device=1;|' anykernel.sh
+          cat > anykernel.sh << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=genevn KSU+SUSFS (5.10.272)
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=genevn
+          device.name2=geneva
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          ### AnyKernel install
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
           cat anykernel.sh
           cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" .
           zip -r9 "$GITHUB_WORKSPACE/genevn-KSU-SUSFS-5.10.272-AK3.zip" . -x ".git/*" "README.md" "*placeholder"
@@ -184,4 +250,3 @@ jobs:
             ${{ github.workspace }}/genevn-KSU-SUSFS-5.10.272-AK3.zip
             ${{ github.workspace }}/out/arch/arm64/boot/Image
             ${{ github.workspace }}/out/.config
-            ${{ github.workspace }}/out/Module.symvers
