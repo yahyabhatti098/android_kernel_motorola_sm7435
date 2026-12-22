@@ -21,10 +21,12 @@ jobs:
       - name: Maximize disk space & add 8GB swap (Full LTO safety)
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /swapfile_ksu
+          sudo chmod 600 /swapfile_ksu
+          sudo mkswap /swapfile_ksu
+          sudo swapon /swapfile_ksu
+          free -h
           df -h
 
       - name: Install build dependencies
@@ -32,7 +34,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev python3 zstd lz4 zip unzip cpio dwarves gcc-aarch64-linux-gnu
 
-      - name: Checkout fork & switch to exact BlissROM commit a4da8996fdea
+      - name: Checkout fork
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -43,12 +45,12 @@ jobs:
           FULL_SHA=$(curl -sf "https://api.github.com/repos/LineageOS/android_kernel_motorola_sm7435/commits/a4da8996fdea" | python3 -c "import sys,json; print(json.load(sys.stdin)['sha'])" || true)
           if [ -n "$FULL_SHA" ]; then
             echo "Resolved exact commit: $FULL_SHA"
-            git fetch --depth=1 https://github.com/LineageOS/android_kernel_motorola_sm7435.git "$FULL_SHA"
-            git checkout "$FULL_SHA"
+            (git fetch --depth=1 https://github.com/LineageOS/android_kernel_motorola_sm7435.git "$FULL_SHA" && git checkout "$FULL_SHA") || echo "Direct SHA fetch blocked, staying on lineage-24.0 HEAD"
           else
             echo "Could not resolve a4da8996fdea directly, staying on lineage-24.0 HEAD"
           fi
           cp /tmp/genevn_stock_defconfig arch/arm64/configs/genevn_stock_defconfig
+          head -n 5 Makefile
 
       - name: Download exact clang-r596125 (Clang 22.0.2)
         run: |
