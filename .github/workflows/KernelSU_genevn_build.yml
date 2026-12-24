@@ -29,15 +29,19 @@ on:
         default: true
         type: boolean
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Maximize disk space & add swap
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           sudo swapoff -a || true
-          sudo rm -f /swapfile /mnt/swapfile
+          sudo rm -f /swapfile /mnt/swapfile /swapfile_ksu
           FREE=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
           SIZE=$((FREE - 25))
           if [ "$SIZE" -gt 32 ]; then SIZE=32; fi
@@ -52,10 +56,10 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex git kmod libelf-dev libssl-dev python3 python-is-python3 rsync zstd lz4 zip unzip cpio dwarves gcc-aarch64-linux-gnu
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y bc bison build-essential ccache curl flex git kmod libelf-dev libssl-dev python3 python-is-python3 rsync zstd lz4 zip unzip cpio dwarves gcc-aarch64-linux-gnu
 
       - name: Checkout fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
@@ -63,14 +67,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ ! -f arch/arm64/configs/genevn_stock_defconfig ]; then
+            echo "ERROR: arch/arm64/configs/genevn_stock_defconfig not found in fork."
+            exit 1
+          fi
           cp arch/arm64/configs/genevn_stock_defconfig /tmp/genevn_stock_defconfig
 
-          FULL_SHA=$(curl -sfL -H "Authorization: Bearer $GH_TOKEN" \
+          FULL_SHA=$(curl -sfL --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/LineageOS/android_kernel_motorola_sm7435/commits/a4da8996fdea" \
-            | python3 -c "import sys,json; print(json.load(sys.stdin)['sha'])" || true)
+            | python3 -c "import sys,json; data=json.load(sys.stdin); print(data.get('sha', '') if isinstance(data, dict) else '')" || true)
 
-          if [ -z "$FULL_SHA" ]; then
-            echo "ERROR: Could not resolve commit a4da8996fdea from GitHub API."
+          if ! printf '%s' "$FULL_SHA" | grep -Eq '^a4da8996fdea[0-9a-f]{28}$'; then
+            echo "ERROR: Could not resolve valid commit a4da8996fdea from GitHub API (got: '$FULL_SHA')."
             exit 1
           fi
 
@@ -87,12 +96,14 @@ jobs:
           git checkout --force "$FULL_SHA"
           git tag -l | xargs -r git tag -d || true
           cp /tmp/genevn_stock_defconfig arch/arm64/configs/genevn_stock_defconfig
+          rm -f /tmp/genevn_stock_defconfig
           head -n 5 Makefile
 
       - name: Download exact clang-r596125 (Clang 22.0.2)
         run: |
+          rm -rf "$GITHUB_WORKSPACE/clang"
           mkdir -p "$GITHUB_WORKSPACE/clang"
-          curl -fsSL --retry 3 \
+          curl -fsSL --retry 3 --retry-delay 5 \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/e7a1fa9e953f2d3ffba29f1436e9124977df813c/clang-r596125.tar.gz" \
             | tar -xz -C "$GITHUB_WORKSPACE/clang"
           "$GITHUB_WORKSPACE/clang/bin/clang" --version
@@ -101,10 +112,15 @@ jobs:
         env:
           KSU_REF: ${{ inputs.ksu_ref }}
         run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/tiann/KernelSU/${KSU_REF}/kernel/setup.sh" | bash -s "$KSU_REF"
+          curl -fsSL --retry 3 --retry-delay 5 "https://raw.githubusercontent.com/tiann/KernelSU/${KSU_REF}/kernel/setup.sh" | bash -s "$KSU_REF"
 
           if [ ! -d KernelSU/.git ]; then
             echo "ERROR: KernelSU/.git not found after setup.sh."
+            exit 1
+          fi
+
+          if [ ! -e drivers/kernelsu ]; then
+            echo "ERROR: Expected drivers/kernelsu symlink not found after setup.sh."
             exit 1
           fi
 
@@ -126,6 +142,7 @@ jobs:
           else
             KSU_VER="${KSU_TAG}-${KSU_SHA}"
           fi
+
           KSU_VER=$(printf '%s' "$KSU_VER" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')
           echo "KSU_VER=$KSU_VER" >> "$GITHUB_ENV"
           echo "Detected KernelSU version: $KSU_VER"
@@ -134,18 +151,26 @@ jobs:
         env:
           SUSFS_COMMIT: ${{ inputs.susfs_commit }}
         run: |
+          rm -rf "$GITHUB_WORKSPACE/susfs4ksu"
           git clone -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git "$GITHUB_WORKSPACE/susfs4ksu"
           git -C "$GITHUB_WORKSPACE/susfs4ksu" checkout "$SUSFS_COMMIT"
 
+          KSU_SUSFS_PATCH="$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
+          SUSFS_PATCH="$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+          if [ ! -f "$KSU_SUSFS_PATCH" ] || [ ! -f "$SUSFS_PATCH" ] || [ ! -d "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/fs" ] || [ ! -d "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/include/linux" ]; then
+            echo "ERROR: Expected SUSFS gki-android12-5.10 patch files not found at '$SUSFS_COMMIT'."
+            exit 1
+          fi
+
           set +e
-          (cd KernelSU && patch -p1 --batch --no-backup-if-mismatch < "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch")
+          (cd KernelSU && patch -p1 --batch --no-backup-if-mismatch < "$KSU_SUSFS_PATCH")
           KSU_PATCH_RC=$?
           set -e
 
           cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/fs/"* fs/
           cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/include/linux/"* include/linux/
 
-          SUSFS_TAG=$(awk '/^#define SUSFS_VERSION/{gsub(/"/,"",$3); print $3}' include/linux/susfs.h || true)
+          SUSFS_TAG=$(awk '/^[[:space:]]*#define[[:space:]]+SUSFS_VERSION[[:space:]]+/{gsub(/"/,"",$3); print $3; exit}' include/linux/susfs.h || true)
           SUSFS_SHA=$(git -C "$GITHUB_WORKSPACE/susfs4ksu" rev-parse --short=7 HEAD)
           if [ -n "$SUSFS_TAG" ]; then
             SUSFS_VER="${SUSFS_TAG}-${SUSFS_SHA}"
@@ -157,13 +182,14 @@ jobs:
           echo "Detected SUSFS version: $SUSFS_VER"
 
           set +e
-          patch -p1 --batch --no-backup-if-mismatch < "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+          patch -p1 --batch --no-backup-if-mismatch < "$SUSFS_PATCH"
           KERNEL_PATCH_RC=$?
           set -e
 
           mapfile -d '' REJ_FILES < <(find . -name '*.rej' -print0)
           if [ "${#REJ_FILES[@]}" -gt 0 ] || [ "$KSU_PATCH_RC" -ne 0 ] || [ "$KERNEL_PATCH_RC" -ne 0 ]; then
             echo "=== PATCH FAILURE (KSU_RC=$KSU_PATCH_RC, KERNEL_RC=$KERNEL_PATCH_RC) ==="
+            echo "NOTE: Official tiann/KernelSU requires ksu_ref to match the upstream commit susfs4ksu synced against."
             mkdir -p "$GITHUB_WORKSPACE/rej_logs"
             for f in "${REJ_FILES[@]}"; do
               echo "--- $f ---"
@@ -178,20 +204,21 @@ jobs:
         env:
           NOMOUNT_REF: ${{ inputs.nomount_ref }}
         run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/maxsteeel/nomount/master/kernel/setup.sh" | bash -s "$NOMOUNT_REF"
+          curl -fsSL --retry 3 --retry-delay 5 "https://raw.githubusercontent.com/maxsteeel/nomount/master/kernel/setup.sh" | bash -s "$NOMOUNT_REF"
 
-          if [ -d NoMount/.git ]; then
-            git -C NoMount log -1 --oneline
-            git -C NoMount fetch --tags --quiet 2>/dev/null || true
-            NM_SHA=$(git -C NoMount rev-parse --short=8 HEAD)
-            NM_TAG=$(git -C NoMount describe --tags --abbrev=0 2>/dev/null || echo "$NOMOUNT_REF")
-            if [ "$NM_TAG" = "$NM_SHA" ]; then
-              NOMOUNT_VER="$NM_SHA"
-            else
-              NOMOUNT_VER="${NM_TAG}-${NM_SHA}"
-            fi
+          if [ ! -d NoMount/.git ] || [ ! -L fs/nomount ]; then
+            echo "ERROR: NoMount setup did not create expected NoMount/.git and fs/nomount symlink."
+            exit 1
+          fi
+
+          git -C NoMount log -1 --oneline
+          git -C NoMount fetch --tags --quiet 2>/dev/null || true
+          NM_SHA=$(git -C NoMount rev-parse --short=8 HEAD)
+          NM_TAG=$(git -C NoMount describe --tags --abbrev=0 2>/dev/null || echo "$NOMOUNT_REF")
+          if [ "$NM_TAG" = "$NM_SHA" ]; then
+            NOMOUNT_VER="$NM_SHA"
           else
-            NOMOUNT_VER="$NOMOUNT_REF"
+            NOMOUNT_VER="${NM_TAG}-${NM_SHA}"
           fi
           NOMOUNT_VER=$(printf '%s' "$NOMOUNT_VER" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')
           echo "NOMOUNT_VER=$NOMOUNT_VER" >> "$GITHUB_ENV"
@@ -211,7 +238,7 @@ jobs:
 
       - name: Upload .rej logs on patch failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rejected-patch-hunks
           path: ${{ github.workspace }}/rej_logs
@@ -252,6 +279,8 @@ jobs:
 
           if [ "$THIN_LTO" = "true" ]; then
             ./scripts/config --file out/.config --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN
+          else
+            ./scripts/config --file out/.config --disable LTO_CLANG_THIN --enable LTO_CLANG_FULL
           fi
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
@@ -263,8 +292,22 @@ jobs:
               exit 1
             fi
           done
-          if [ "$INCLUDE_NOMOUNT" = "true" ] && ! grep -qx "CONFIG_NOMOUNT=y" out/.config; then
-            echo "ERROR: Expected CONFIG_NOMOUNT=y in out/.config after olddefconfig!"
+          if [ "$INCLUDE_NOMOUNT" = "true" ]; then
+            if ! grep -qx "CONFIG_NOMOUNT=y" out/.config; then
+              echo "ERROR: Expected CONFIG_NOMOUNT=y in out/.config after olddefconfig!"
+              exit 1
+            fi
+          elif grep -qx "CONFIG_NOMOUNT=y" out/.config; then
+            echo "ERROR: Unexpected CONFIG_NOMOUNT=y when include_nomount=false!"
+            exit 1
+          fi
+          if [ "$THIN_LTO" = "true" ]; then
+            if ! grep -qx "CONFIG_LTO_CLANG_THIN=y" out/.config; then
+              echo "ERROR: Expected CONFIG_LTO_CLANG_THIN=y in out/.config after olddefconfig!"
+              exit 1
+            fi
+          elif ! grep -qx "CONFIG_LTO_CLANG_FULL=y" out/.config; then
+            echo "ERROR: Expected CONFIG_LTO_CLANG_FULL=y in out/.config after olddefconfig!"
             exit 1
           fi
 
@@ -284,7 +327,20 @@ jobs:
           INCLUDE_NOMOUNT: ${{ inputs.include_nomount }}
           THIN_LTO: ${{ inputs.thin_lto }}
         run: |
+          if [ ! -s "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" ] || [ ! -s "$GITHUB_WORKSPACE/out/.config" ]; then
+            echo "ERROR: Built Image or .config missing/empty."
+            exit 1
+          fi
+          if [ -z "${KERNEL_RELEASE:-}" ] || [ -z "${KSU_VER:-}" ] || [ -z "${SUSFS_VER:-}" ]; then
+            echo "ERROR: Missing version metadata (KERNEL_RELEASE='${KERNEL_RELEASE:-}', KSU_VER='${KSU_VER:-}', SUSFS_VER='${SUSFS_VER:-}')."
+            exit 1
+          fi
+
           if [ "$INCLUDE_NOMOUNT" = "true" ]; then
+            if [ -z "${NOMOUNT_VER:-}" ]; then
+              echo "ERROR: Missing NOMOUNT_VER metadata while include_nomount=true."
+              exit 1
+            fi
             NOMOUNT_TAG="NoMount-${NOMOUNT_VER}"
           else
             NOMOUNT_TAG="NoMount-OFF"
@@ -305,6 +361,7 @@ jobs:
           echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
           echo "CONFIG_NAME=${CONFIG_NAME}" >> "$GITHUB_ENV"
 
+          rm -rf "$GITHUB_WORKSPACE/AK3" "$GITHUB_WORKSPACE/${ZIP_NAME}"
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AK3"
           cd "$GITHUB_WORKSPACE/AK3"
           cat > anykernel.sh << 'EOF'
@@ -356,7 +413,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/out/.config" "$GITHUB_WORKSPACE/${CONFIG_NAME}"
 
       - name: Upload Kernel Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: |
