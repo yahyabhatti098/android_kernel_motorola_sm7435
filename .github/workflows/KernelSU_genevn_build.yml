@@ -3,20 +3,25 @@ name: Build genevn Kernel (KSU + SUSFS + NoMount)
 on:
   workflow_dispatch:
     inputs:
+      ksu_ref:
+        description: 'tiann/KernelSU commit/tag/branch (6f02d301 = v3.3.2+7, synced with susfs4ksu 6f9968f; v3.3.2 tag fails to patch)'
+        required: true
+        default: '6f02d301'
+        type: string
+      susfs_commit:
+        description: 'susfs4ksu commit/branch (6f9968f = latest gki-android12-5.10 v2.4.0, synced with KernelSU 6f02d301)'
+        required: true
+        default: '6f9968f'
+        type: string
       include_nomount:
         description: 'Bake NoMount into kernel (CONFIG_NOMOUNT=y). Uncheck to keep using nomount.ko LKM.'
         required: true
         default: true
         type: boolean
       nomount_ref:
-        description: 'NoMount tag/commit (v2.4.0 recommended to match v2.4.0 metamodule ZIP)'
+        description: 'NoMount tag/commit (v2.4.0 = latest stable, matches v2.4.0 metamodule ZIP)'
         required: true
         default: 'v2.4.0'
-        type: string
-      susfs_commit:
-        description: 'susfs4ksu commit/branch'
-        required: true
-        default: '784ac9e'
         type: string
       thin_lto:
         description: 'Use Thin LTO (faster, avoids OOM, keeps CFI & module ABI)'
@@ -92,34 +97,75 @@ jobs:
             | tar -xz -C "$GITHUB_WORKSPACE/clang"
           "$GITHUB_WORKSPACE/clang/bin/clang" --version
 
-      - name: Integrate Official tiann/KernelSU (64833c0)
+      - name: Integrate Official tiann/KernelSU
+        env:
+          KSU_REF: ${{ inputs.ksu_ref }}
         run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/tiann/KernelSU/64833c0/kernel/setup.sh" | bash -s 64833c0
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/tiann/KernelSU/${KSU_REF}/kernel/setup.sh" | bash -s "$KSU_REF"
 
-      - name: Integrate SUSFS v2.4.0 (gki-android12-5.10)
+          if [ ! -d KernelSU/.git ]; then
+            echo "ERROR: KernelSU/.git not found after setup.sh."
+            exit 1
+          fi
+
+          git -C KernelSU fetch --tags --quiet 2>/dev/null || true
+          RESOLVED_REF=$(git -C KernelSU rev-parse --verify "${KSU_REF}^{commit}" 2>/dev/null \
+            || git -C KernelSU rev-parse --verify "origin/${KSU_REF}^{commit}" 2>/dev/null \
+            || true)
+          HEAD_SHA=$(git -C KernelSU rev-parse HEAD)
+          if [ -z "$RESOLVED_REF" ] || [ "$HEAD_SHA" != "$RESOLVED_REF" ]; then
+            echo "ERROR: KernelSU checkout mismatch (requested '$KSU_REF' -> '${RESOLVED_REF:-unresolved}', got '$HEAD_SHA')."
+            exit 1
+          fi
+
+          git -C KernelSU log -1 --oneline
+          KSU_SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
+          KSU_TAG=$(git -C KernelSU describe --tags --abbrev=0 2>/dev/null || echo "$KSU_REF")
+          if [ "$KSU_TAG" = "$KSU_SHA" ]; then
+            KSU_VER="$KSU_SHA"
+          else
+            KSU_VER="${KSU_TAG}-${KSU_SHA}"
+          fi
+          KSU_VER=$(printf '%s' "$KSU_VER" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')
+          echo "KSU_VER=$KSU_VER" >> "$GITHUB_ENV"
+          echo "Detected KernelSU version: $KSU_VER"
+
+      - name: Integrate SUSFS (gki-android12-5.10)
+        env:
+          SUSFS_COMMIT: ${{ inputs.susfs_commit }}
         run: |
           git clone -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git "$GITHUB_WORKSPACE/susfs4ksu"
-          git -C "$GITHUB_WORKSPACE/susfs4ksu" checkout "${{ inputs.susfs_commit }}"
+          git -C "$GITHUB_WORKSPACE/susfs4ksu" checkout "$SUSFS_COMMIT"
 
-          cp "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" KernelSU/
           set +e
-          (cd KernelSU && patch -p1 --batch --no-backup-if-mismatch < 10_enable_susfs_for_ksu.patch)
+          (cd KernelSU && patch -p1 --batch --no-backup-if-mismatch < "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch")
           KSU_PATCH_RC=$?
           set -e
 
           cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/fs/"* fs/
           cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/include/linux/"* include/linux/
-          cp "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch" .
+
+          SUSFS_TAG=$(awk '/^#define SUSFS_VERSION/{gsub(/"/,"",$3); print $3}' include/linux/susfs.h || true)
+          SUSFS_SHA=$(git -C "$GITHUB_WORKSPACE/susfs4ksu" rev-parse --short=7 HEAD)
+          if [ -n "$SUSFS_TAG" ]; then
+            SUSFS_VER="${SUSFS_TAG}-${SUSFS_SHA}"
+          else
+            SUSFS_VER="${SUSFS_SHA}"
+          fi
+          SUSFS_VER=$(printf '%s' "$SUSFS_VER" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')
+          echo "SUSFS_VER=$SUSFS_VER" >> "$GITHUB_ENV"
+          echo "Detected SUSFS version: $SUSFS_VER"
+
           set +e
-          patch -p1 --batch --no-backup-if-mismatch < 50_add_susfs_in_gki-android12-5.10.patch
+          patch -p1 --batch --no-backup-if-mismatch < "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
           KERNEL_PATCH_RC=$?
           set -e
 
-          REJS=$(find . -name '*.rej')
-          if [ -n "$REJS" ] || [ "$KSU_PATCH_RC" -ne 0 ] || [ "$KERNEL_PATCH_RC" -ne 0 ]; then
+          mapfile -d '' REJ_FILES < <(find . -name '*.rej' -print0)
+          if [ "${#REJ_FILES[@]}" -gt 0 ] || [ "$KSU_PATCH_RC" -ne 0 ] || [ "$KERNEL_PATCH_RC" -ne 0 ]; then
             echo "=== PATCH FAILURE (KSU_RC=$KSU_PATCH_RC, KERNEL_RC=$KERNEL_PATCH_RC) ==="
             mkdir -p "$GITHUB_WORKSPACE/rej_logs"
-            for f in $REJS; do
+            for f in "${REJ_FILES[@]}"; do
               echo "--- $f ---"
               cat "$f"
               cp --parents "$f" "$GITHUB_WORKSPACE/rej_logs/"
@@ -129,13 +175,33 @@ jobs:
 
       - name: Integrate NoMount built-in (optional)
         if: ${{ inputs.include_nomount }}
+        env:
+          NOMOUNT_REF: ${{ inputs.nomount_ref }}
         run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -s "${{ inputs.nomount_ref }}"
-          REJS=$(find . -name '*.rej')
-          if [ -n "$REJS" ]; then
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/maxsteeel/nomount/master/kernel/setup.sh" | bash -s "$NOMOUNT_REF"
+
+          if [ -d NoMount/.git ]; then
+            git -C NoMount log -1 --oneline
+            git -C NoMount fetch --tags --quiet 2>/dev/null || true
+            NM_SHA=$(git -C NoMount rev-parse --short=8 HEAD)
+            NM_TAG=$(git -C NoMount describe --tags --abbrev=0 2>/dev/null || echo "$NOMOUNT_REF")
+            if [ "$NM_TAG" = "$NM_SHA" ]; then
+              NOMOUNT_VER="$NM_SHA"
+            else
+              NOMOUNT_VER="${NM_TAG}-${NM_SHA}"
+            fi
+          else
+            NOMOUNT_VER="$NOMOUNT_REF"
+          fi
+          NOMOUNT_VER=$(printf '%s' "$NOMOUNT_VER" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')
+          echo "NOMOUNT_VER=$NOMOUNT_VER" >> "$GITHUB_ENV"
+          echo "Detected NoMount version: $NOMOUNT_VER"
+
+          mapfile -d '' REJ_FILES < <(find . -name '*.rej' -print0)
+          if [ "${#REJ_FILES[@]}" -gt 0 ]; then
             echo "=== NOMOUNT REJECTED HUNKS ==="
             mkdir -p "$GITHUB_WORKSPACE/rej_logs"
-            for f in $REJS; do
+            for f in "${REJ_FILES[@]}"; do
               echo "--- $f ---"
               cat "$f"
               cp --parents "$f" "$GITHUB_WORKSPACE/rej_logs/"
@@ -152,6 +218,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Configure, Verify UTS_RELEASE, & Build Kernel Image
+        env:
+          INCLUDE_NOMOUNT: ${{ inputs.include_nomount }}
+          THIN_LTO: ${{ inputs.thin_lto }}
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           sed -i "s/-dirty//g" scripts/setlocalversion || true
@@ -174,18 +243,30 @@ jobs:
             --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
             --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
             --enable KSU_SUSFS_OPEN_REDIRECT \
-            --enable KSU_SUSFS_SUS_MAP
+            --enable KSU_SUSFS_SUS_MAP \
+            --enable KSU_SUSFS_PRIORITY_UID_FILTER
 
-          if [ "${{ inputs.include_nomount }}" = "true" ]; then
+          if [ "$INCLUDE_NOMOUNT" = "true" ]; then
             ./scripts/config --file out/.config --enable NOMOUNT
           fi
 
-          if [ "${{ inputs.thin_lto }}" = "true" ]; then
+          if [ "$THIN_LTO" = "true" ]; then
             ./scripts/config --file out/.config --disable LTO_CLANG_FULL --enable LTO_CLANG_THIN
           fi
 
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_LTO|CONFIG_CFI|CONFIG_MODVERSIONS|CONFIG_LOCALVERSION|CONFIG_DEBUG_INFO|CONFIG_WERROR' out/.config
+
+          for opt in CONFIG_KSU=y CONFIG_KSU_SUSFS=y; do
+            if ! grep -qx "$opt" out/.config; then
+              echo "ERROR: Expected $opt in out/.config after olddefconfig!"
+              exit 1
+            fi
+          done
+          if [ "$INCLUDE_NOMOUNT" = "true" ] && ! grep -qx "CONFIG_NOMOUNT=y" out/.config; then
+            echo "ERROR: Expected CONFIG_NOMOUNT=y in out/.config after olddefconfig!"
+            exit 1
+          fi
 
           make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-error" modules_prepare
           cat out/include/generated/utsrelease.h
@@ -193,11 +274,37 @@ jobs:
             echo "ERROR: UTS_RELEASE mismatch! Vendor modules will fail to load at boot."
             exit 1
           fi
+          KERNEL_RELEASE=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' out/include/generated/utsrelease.h)
+          echo "KERNEL_RELEASE=$KERNEL_RELEASE" >> "$GITHUB_ENV"
 
           make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS="-D__ANDROID_COMMON_KERNEL__ -Wno-error" Image
 
       - name: Package AnyKernel3 ZIP
+        env:
+          INCLUDE_NOMOUNT: ${{ inputs.include_nomount }}
+          THIN_LTO: ${{ inputs.thin_lto }}
         run: |
+          if [ "$INCLUDE_NOMOUNT" = "true" ]; then
+            NOMOUNT_TAG="NoMount-${NOMOUNT_VER}"
+          else
+            NOMOUNT_TAG="NoMount-OFF"
+          fi
+
+          if [ "$THIN_LTO" = "true" ]; then
+            LTO_TAG="ThinLTO"
+          else
+            LTO_TAG="FullLTO"
+          fi
+
+          BASE_NAME="genevn-${KERNEL_RELEASE}_KernelSU-${KSU_VER}_SUSFS-${SUSFS_VER}_${NOMOUNT_TAG}_${LTO_TAG}"
+          ZIP_NAME="${BASE_NAME}-AK3.zip"
+          IMAGE_NAME="${BASE_NAME}-Image"
+          CONFIG_NAME="${BASE_NAME}.config"
+          echo "ARTIFACT_NAME=${BASE_NAME}" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
+          echo "CONFIG_NAME=${CONFIG_NAME}" >> "$GITHUB_ENV"
+
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AK3"
           cd "$GITHUB_WORKSPACE/AK3"
           cat > anykernel.sh << 'EOF'
@@ -206,7 +313,7 @@ jobs:
 
           ### AnyKernel setup
           properties() { '
-          kernel.string=genevn KSU+SUSFS (5.10.272)
+          kernel.string=__KERNEL_STRING__
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -238,15 +345,22 @@ jobs:
           split_boot;
           flash_boot;
           EOF
+
+          KERNEL_STRING="genevn ${KERNEL_RELEASE} | KernelSU ${KSU_VER} | SUSFS ${SUSFS_VER} | ${NOMOUNT_TAG} | ${LTO_TAG}"
+          sed -i "s#__KERNEL_STRING__#${KERNEL_STRING}#" anykernel.sh
           cat anykernel.sh
           cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" .
-          zip -r9 "$GITHUB_WORKSPACE/genevn-KSU-SUSFS-5.10.272-AK3.zip" . -x ".git/*" "README.md" "*placeholder"
+          zip -r9 "$GITHUB_WORKSPACE/${ZIP_NAME}" . -x ".git/*" ".github/*" "README.md" "*placeholder"
+
+          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/${IMAGE_NAME}"
+          cp "$GITHUB_WORKSPACE/out/.config" "$GITHUB_WORKSPACE/${CONFIG_NAME}"
 
       - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: genevn-kernel-artifacts
+          name: ${{ env.ARTIFACT_NAME }}
           path: |
-            ${{ github.workspace }}/genevn-KSU-SUSFS-5.10.272-AK3.zip
-            ${{ github.workspace }}/out/arch/arm64/boot/Image
-            ${{ github.workspace }}/out/.config
+            ${{ github.workspace }}/${{ env.ZIP_NAME }}
+            ${{ github.workspace }}/${{ env.IMAGE_NAME }}
+            ${{ github.workspace }}/${{ env.CONFIG_NAME }}
+          if-no-files-found: error
